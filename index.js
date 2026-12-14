@@ -176,8 +176,47 @@ function handle(p, msg, raw) {
 }
 
 // ---------- servidor HTTP + WebSocket ----------
-const server = http.createServer((req, res) => {
-  const cors = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+// login anônimo feito pelo servidor: o jogo não precisa saber nada do Supabase
+const guestHits = new Map(); // ip -> { n, t }
+function readJson(req, max = 2048) {
+  return new Promise(resolve => {
+    let b = ''; req.on('data', d => { b += d; if (b.length > max) { b = ''; req.destroy(); } });
+    req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch (e) { resolve({}); } });
+    req.on('error', () => resolve({}));
+  });
+}
+async function guestLogin(body) {
+  if (!REQUIRE_AUTH) return { token: '', refresh: '', exp: Math.floor(Date.now() / 1000) + 3600, uid: '' };
+  const refresh = typeof body.refresh === 'string' ? body.refresh.slice(0, 200) : '';
+  const call = async (path, payload) => {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+    try { return await fetch(SUPABASE_URL + path, { method: 'POST', headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctl.signal }); }
+    finally { clearTimeout(to); }
+  };
+  let r = null;
+  if (refresh) { try { r = await call('/auth/v1/token?grant_type=refresh_token', { refresh_token: refresh }); if (!r.ok) r = null; } catch (e) { r = null; } }
+  if (!r) r = await call('/auth/v1/signup', { data: {} });
+  if (!r.ok) throw new Error('Supabase recusou (' + r.status + '). Ative "Allow anonymous sign-ins".');
+  const j = await r.json();
+  return { token: j.access_token, refresh: j.refresh_token, exp: j.expires_at || Math.floor(Date.now() / 1000) + (j.expires_in || 3600), uid: j.user && j.user.id };
+}
+
+const server = http.createServer(async (req, res) => {
+  const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Cache-Control': 'no-store' };
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  if (req.method === 'POST' && req.url === '/guest') {
+    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').toString().split(',')[0].trim();
+    const now = Date.now(), h = guestHits.get(ip) || { n: 0, t: now };
+    if (now - h.t > 60000) { h.n = 0; h.t = now; }
+    guestHits.set(ip, h); if (guestHits.size > 5000) guestHits.clear();
+    if (++h.n > 20) { res.writeHead(429, Object.assign({ 'Content-Type': 'application/json' }, cors)); return res.end('{"error":"muitas tentativas"}'); }
+    try {
+      const out = await guestLogin(await readJson(req));
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors)); return res.end(JSON.stringify(out));
+    } catch (e) {
+      res.writeHead(502, Object.assign({ 'Content-Type': 'application/json' }, cors)); return res.end(JSON.stringify({ error: String(e.message || e) }));
+    }
+  }
   if (req.url === '/health' || req.url === '/') {
     let n = 0; for (const r of rooms.values()) n += r.players.size;
     res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
